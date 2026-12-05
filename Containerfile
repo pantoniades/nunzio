@@ -53,7 +53,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 CMD ["nunzio-bot"]
 
 LABEL maintainer="philip" \
-      version="0.1.0" \
+      version="0.10.0" \
       description="Nunzio - Local Workout Assistant" \
       org.opencontainers.image.title="nunzio" \
-      org.opencontainers.image.version="0.1.0"
+      org.opencontainers.image.version="0.10.0"
