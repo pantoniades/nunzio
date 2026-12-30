@@ -13,7 +13,8 @@ from ..database.repository import (
     training_principle_repo,
     workout_set_repo,
 )
-from ..stats import compute_consistency
+from ..exercise_names import is_assisted
+from ..stats import best_set, compute_consistency
 from .schemas import UserIntent
 
 CARDIO_GROUPS = {"cardio"}
@@ -162,15 +163,20 @@ async def build_coaching_context(
 
                 # PR: true all-time heaviest set for this exercise (not just within
                 # the recent window), so the coach prescribes against the real ceiling.
-                prs = await workout_set_repo.get_personal_records(
-                    session, exercise.id, user_id, limit=1
+                all_sets = await workout_set_repo.get_by_exercise(
+                    session, exercise.id, user_id, limit=1000
                 )
-                if prs:
-                    pr = prs[0]
+                pr = best_set(all_sets, exercise.name)
+                if pr:
                     pr_date = pr.set_date.strftime("%b %d")
                     ex_lines.append(
                         f"PR (all-time): {pr.weight:g} {pr.weight_unit} x {pr.reps} reps ({pr_date})"
                     )
+                    if is_assisted(exercise.name):
+                        ex_lines.append(
+                            "NOTE: the weight is assistance — LESS is harder. Progress "
+                            "means lowering it."
+                        )
 
         sections.append("\n".join(ex_lines))
 

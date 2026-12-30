@@ -98,8 +98,8 @@ def test_streak_not_blocked_by_recent_nudge():
 # --- v0.10: backoff and pause ---
 
 def test_nudge_interval_backs_off_but_never_stops():
-    assert [nudge_interval_days(n) for n in range(7)] == [2, 2, 4, 7, 14, 30, 30]
-    assert nudge_interval_days(500) == 30
+    assert [nudge_interval_days(n) for n in range(10)] == [2, 2, 3, 4, 5, 7, 7, 10, 14, 14]
+    assert nudge_interval_days(500) == 14
 
 
 def test_unanswered_nudges_thin_out():
@@ -112,12 +112,20 @@ def test_unanswered_nudges_thin_out():
         ) is not None
 
     assert due(2, 1)          # second nudge: still every other day
-    assert not due(2, 2)      # third waits 4 days
-    assert due(4, 2)
-    assert not due(6, 3)      # fourth waits a week
-    assert due(7, 3)
-    assert not due(29, 9)     # long-ignored: monthly, but it does come
-    assert due(30, 9)
+    assert not due(2, 2)      # third waits 3 days
+    assert due(3, 2)
+    assert not due(3, 3)      # fourth waits 4
+    assert due(4, 3)
+    assert not due(13, 20)    # long-ignored: every two weeks, but it does come
+    assert due(14, 20)
+
+
+def test_long_average_gap_does_not_delay_the_first_nudge():
+    """Dec 2026: a month off made avg_gap ~8, so the first nudge came on day 13."""
+    assert consistency_trigger(_stats(days_since_last=4, avg_gap=8.0), TODAY, None) is None
+    assert consistency_trigger(
+        _stats(days_since_last=5, avg_gap=8.0), TODAY, None
+    ) is not None
 
 
 def test_no_nudge_while_paused():

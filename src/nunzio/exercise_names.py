@@ -14,6 +14,7 @@ _SYNONYMS = {
     "dumbell": "dumbbell",
     "bb": "barbell",
     "scap": "scapular",
+    "assist": "assisted",
 }
 
 # Tokens that make a different exercise: "dumbbell bench press" is not "bench press",
@@ -60,7 +61,9 @@ def normalize_tokens(name: str) -> set[str]:
 def score_match(query: str, name: str) -> float:
     """Jaccard overlap of normalized tokens, penalized when the names differ in kind.
 
-    Two things halve the score: an equipment/angle mismatch, and a query that adds
+    Three things halve the score: an equipment/angle mismatch; each name having a
+    distinguishing word the other lacks ("front dumbbell raise" vs "Dumbbell Lateral
+    Raise" — the Nov 22 mis-merge); and a query that adds
     qualifiers to a short generic name ("scapular pushups" is not "Pushup",
     "dumbbell hammer curl" is not "Dumbbell Curl" — the Nov 14 and Oct 13 mis-merges).
     The reverse — an abbreviated query like "bench" for "Bench Press" — is fine.
@@ -74,9 +77,19 @@ def score_match(query: str, name: str) -> float:
     # exempt: there an extra word is usually redundancy ("incline dumbbell bench
     # press" for "Incline Dumbbell Press"), not a different movement.
     more_specific = n < q and len(n) <= 2
-    if (q ^ n) & _VARIANT_TOKENS or more_specific:
+    only_q, only_n = q - n - _VARIANT_TOKENS, n - q - _VARIANT_TOKENS
+    # "Bench" and "press" stand in for each other ("incline dumbbell bench").
+    different_movement = (
+        bool(only_q) and bool(only_n) and only_q | only_n != {"bench", "press"}
+    )
+    if (q ^ n) & _VARIANT_TOKENS or more_specific or different_movement:
         score *= _VARIANT_PENALTY
     return score
+
+
+def is_assisted(name: str) -> bool:
+    """True for assisted dips/pull-ups, where the weight is help: less is harder."""
+    return "assisted" in normalize_tokens(name)
 
 
 def same_but_for_equipment(query: str, name: str) -> bool:
@@ -96,7 +109,7 @@ _GROUP_RULES: list[tuple[str, str]] = [
      r"|swim|swimming|rowing machine|erg|stair|stepper|spin)\b", "cardio"),
     (r"\b(stretch|stretching|yoga|mobility|foam roll)", "flexibility"),
     (r"\bleg curl|\bhamstring curl", "legs"),
-    (r"\b(face pull|rear delt|lateral raise|front raise|shoulder|overhead press|arnold"
+    (r"\b(face pull|rear delt|(?:lateral|front|side)\b.*\braise|shoulder|overhead press|arnold"
      r"|military|pull[\s-]?apart|upright row|shrug)", "shoulders"),
     (r"\b(tricep|triceps|skull|pushdown|push-down|rope pulldown|dip|kickback)", "triceps"),
     (r"\b(row|pulldown|pull[\s-]?down|pull[\s-]?up|chin[\s-]?up|lat\b|deadlift"

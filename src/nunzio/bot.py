@@ -2,6 +2,7 @@
 
 import logging
 import sys
+import time
 from urllib.parse import urlparse
 
 from telegram import Update
@@ -18,6 +19,11 @@ logger = logging.getLogger(__name__)
 
 # How often the check-in job wakes to look for users due a proactive message.
 _CHECKIN_INTERVAL_SECONDS = 3600
+# During an outage PTB fails twice a minute; log the same error at most this often
+# (a 16-hour DNS outage on Dec 4 wrote ~1,900 identical lines).
+_NETWORK_LOG_INTERVAL_SECONDS = 900
+# error text -> (when last logged, how many suppressed since)
+_network_errors: dict[str, tuple[float, int]] = {}
 
 
 class NunzioBot:
@@ -97,11 +103,19 @@ class NunzioBot:
     @staticmethod
     async def _on_error(update: object, context) -> None:
         """Transient Telegram/network failures (Bad Gateway, DNS blips) are routine
-        for a long-polling bot and PTB retries them — one WARNING line, no traceback.
+        for a long-polling bot and PTB retries them — one WARNING line, no traceback,
+        and repeats of the same error at most every 15 minutes.
         Anything else is a real bug and keeps its traceback."""
         err = context.error
         if isinstance(err, NetworkError):
-            logger.warning("Telegram network error (will retry): %s", err)
+            key, now = str(err), time.monotonic()
+            last, suppressed = _network_errors.get(key, (None, 0))
+            if last is not None and now - last < _NETWORK_LOG_INTERVAL_SECONDS:
+                _network_errors[key] = (last, suppressed + 1)
+                return
+            _network_errors[key] = (now, 0)
+            more = f" ({suppressed} more since last logged)" if suppressed else ""
+            logger.warning("Telegram network error (will retry): %s%s", err, more)
         else:
             logger.error("Unhandled error in Telegram handler", exc_info=err)
 

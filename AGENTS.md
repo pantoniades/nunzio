@@ -15,6 +15,8 @@ pytest tests/test_exercise_matching.py tests/test_repeat_modifiers.py \
 
 # Full test suite (needs the LLM + MySQL) — the bar for "done"
 pytest tests/
+# Files use separate user ids, so they can run in parallel — but at most 4 pytest
+# processes at once: llama-swap answers 429 beyond that, and the live bot shares it.
 
 # Run the CLI
 nunzio                          # uses entry point
@@ -31,6 +33,7 @@ python scripts/migrate_v07.py      # v0.7: user_settings table
 python scripts/migrate_v08.py      # v0.8: proactive_log table
 python scripts/migrate_v09.py      # v0.9: exercise cleanup — dry run; --apply to write (back up first)
 python scripts/migrate_v10.py      # v0.10: unit + nudge-pause columns, exercise cleanup — dry run; --apply
+python scripts/migrate_v11.py      # v0.11: repair two mislogs — dry run; --apply
 ```
 
 ## Workflow
@@ -50,7 +53,7 @@ src/nunzio/
 ├── bot.py             # Telegram bot via long-polling (entry point: nunzio-bot)
 ├── checkin.py         # Proactive Telegram check-ins (PR / streak / nudge)
 ├── exercise_names.py  # Name normalization, match scoring, muscle-group guessing (pure)
-├── stats.py           # Consistency stats
+├── stats.py           # Consistency stats, load comparison, PR detection (pure)
 ├── config.py          # Pydantic settings (.env)
 ├── main.py            # Thin wrapper → cli.main()
 ├── database/

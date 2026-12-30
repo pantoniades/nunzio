@@ -6,6 +6,60 @@ without risking import cycles between core.py and llm/context.py.
 
 from datetime import date as date_type, timedelta
 
+from .exercise_names import is_assisted
+
+_LBS_PER_KG = 2.20462
+
+
+def convert_weight(value: float, from_unit: str, to_unit: str) -> float:
+    """Convert a weight between lbs and kg. Unknown units pass through unchanged."""
+    if from_unit == to_unit:
+        return value
+    if from_unit == "kg" and to_unit == "lbs":
+        return value * _LBS_PER_KG
+    if from_unit == "lbs" and to_unit == "kg":
+        return value / _LBS_PER_KG
+    return value
+
+
+def load_key(weight: float, unit: str | None, exercise_name: str) -> float:
+    """Comparable difficulty of a load: pounds, negated when the weight is assistance.
+
+    Bigger is always harder, so 20 kg beats 35 lbs and 90 lbs of help on an assisted
+    dip beats 100.
+    """
+    lbs = round(convert_weight(weight, unit or "lbs", "lbs"), 1)
+    return -lbs if is_assisted(exercise_name) else lbs
+
+
+def best_set(sets: list, exercise_name: str):
+    """The hardest weighted set (the earliest one on a tie), or None."""
+    weighted = [s for s in sets if s.weight is not None]
+    if not weighted:
+        return None
+    return min(
+        weighted,
+        key=lambda s: (-load_key(s.weight, s.weight_unit, exercise_name), s.id),
+    )
+
+
+def fresh_pr(sets: list, today: date_type):
+    """A record set today or yesterday that beat an earlier day's sets, or None.
+
+    An exercise's first day is a baseline, not a record.
+    """
+    by_ex: dict[int, list] = {}
+    for s in sets:
+        if s.weight is not None:
+            by_ex.setdefault(s.exercise_id, []).append(s)
+    for ex_sets in by_ex.values():
+        name = ex_sets[0].exercise.name if ex_sets[0].exercise else ""
+        pr = best_set(ex_sets, name)
+        day = pr.set_date.date()
+        if (today - day).days <= 1 and any(s.set_date.date() < day for s in ex_sets):
+            return pr
+    return None
+
 
 def compute_consistency(
     dates_90: list, dates_30: list, today: date_type | None = None

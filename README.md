@@ -15,7 +15,7 @@ Two interfaces: interactive CLI for local use, Telegram bot for mobile (at the g
 - Body-weight tracking ("weight 179.8") with trend vs. your last weigh-in
 - Coaching grounded in your own data: prescribes only exercises you actually do, at weights from your last sessions, and eases you back in after a layoff. Uses history, volume trends, consistency, lagging muscle groups, body-weight trend, exercise guidance, and training principles
 - Encouraging one-liner after notable logs (PRs, first time, back after a gap); a lighter warm-up set is never scolded
-- Proactive Telegram check-ins: PR congrats, streak milestones, and inactivity nudges (from 3 days idle, never more than every other day)
+- Proactive Telegram check-ins: PR congrats, streak milestones, and inactivity nudges (by day 5 idle at the latest, never more than every other day, thinning to every two weeks)
 - Per-user timezone, settable in chat ("set my timezone to Tokyo", "I'm in London now") — relative dates like "yesterday" resolve in your current zone
 - Intent classification with exercise and muscle group extraction in a single LLM call
 - Exercise catalog seeded with 29 exercises; new ones are created as you log them, with a guessed muscle group. Equipment-aware matching keeps "dumbbell bench press" separate from barbell bench press, and different machines for the same movement stay separate because their loads aren't comparable
@@ -134,6 +134,7 @@ python scripts/migrate_v07.py   # → v0.7: adds user_settings (per-user timezon
 python scripts/migrate_v08.py   # → v0.8: adds proactive_log (check-in dedup)
 python scripts/migrate_v09.py   # → v0.9: exercise cleanup — dry run; add --apply to write
 python scripts/migrate_v10.py   # → v0.10: unit + nudge-pause columns, exercise cleanup — dry run; add --apply
+python scripts/migrate_v11.py   # → v0.11: repair two mislogs — dry run; add --apply
 ```
 
 All are idempotent — safe to run multiple times. `migrate_v07.py` and
@@ -232,6 +233,7 @@ scripts/
 ├── migrate_v07.py       # v0.7 migration (user_settings: per-user timezone)
 ├── migrate_v08.py       # v0.8 migration (proactive_log)
 ├── migrate_v09.py       # v0.9 exercise cleanup (dry run unless --apply)
+├── migrate_v11.py       # v0.11 mislog repair (dry run unless --apply)
 └── migrate_v10.py       # v0.10 unit/pause columns + exercise cleanup (dry run unless --apply)
 
 tests/                         # 168 tests; most hit the real LLM + MySQL

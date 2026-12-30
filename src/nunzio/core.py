@@ -16,10 +16,16 @@ from .database.repository import (
     user_settings_repo,
     workout_set_repo,
 )
-from .exercise_names import guess_muscle_group, same_but_for_equipment, score_match
+from .exercise_names import (
+    guess_muscle_group,
+    is_assisted,
+    normalize_tokens,
+    same_but_for_equipment,
+    score_match,
+)
 from .llm.client import LLMClient
 from .llm.context import build_coaching_context
-from .stats import compute_consistency
+from .stats import compute_consistency, convert_weight as _convert_weight, load_key
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +39,6 @@ _SWAP_WEIGHT_MAX = 15.0
 # (e.g. "20 lb" routed to log_weight). Override phrases below bypass the guard.
 _PLAUSIBLE_BODY_WEIGHT = {"lbs": (50.0, 700.0), "kg": (25.0, 320.0)}
 _BODY_WEIGHT_OVERRIDE = ("body weight", "bodyweight", "i weigh", "my weight")
-
-_LBS_PER_KG = 2.20462
 
 _UNIT_NAMES = {"lbs": "pounds", "kg": "kilograms"}
 # "Stop nudging me" with no date: held until the user says otherwise.
@@ -55,17 +59,6 @@ _GROUP_SYNONYMS = {
     "core": "core", "abs": "core", "ab": "core",
     "flexibility": "flexibility", "stretching": "flexibility", "mobility": "flexibility",
 }
-
-
-def _convert_weight(value: float, from_unit: str, to_unit: str) -> float:
-    """Convert a weight between lbs and kg. Unknown units pass through unchanged."""
-    if from_unit == to_unit:
-        return value
-    if from_unit == "kg" and to_unit == "lbs":
-        return value * _LBS_PER_KG
-    if from_unit == "lbs" and to_unit == "kg":
-        return value / _LBS_PER_KG
-    return value
 
 
 def _is_plausible_body_weight(weight: float, unit: str) -> bool:
@@ -120,6 +113,13 @@ class MessageHandler:
         # as-is it became 10 assumed reps @ bodyweight (Nov 14) — coach instead.
         if intent.intent == "log_workout" and self._is_plan_not_log(message):
             intent.intent = "coaching"
+
+        # "Assist dip 10@100 less weight is heavier" was read as an edit (Dec 29; as a
+        # coaching question on other tries) and the set was lost. Exercise + numbers
+        # with nothing that suggests a correction or a question is a log.
+        if intent.intent in ("edit_set", "coaching") and self._is_set_log(message):
+            intent.intent = "log_workout"
+            intent.confidence = max(intent.confidence, 0.9)
 
         if intent.intent == "log_workout" and intent.confidence > 0.5:
             # _handle_log_workout extracts the workout data itself (sequentially).
@@ -194,6 +194,22 @@ class MessageHandler:
             r"|want to|wanna|thinking (?:of|about))\b",
             message.replace("\u2019", "'"),
             re.IGNORECASE,
+        ))
+
+    @staticmethod
+    def _is_set_log(message: str) -> bool:
+        """True for "<exercise> 12@55 ..." with nothing in it that suggests a correction,
+        a question, or a plan."""
+        if re.search(
+            r"[#?]|\b(can|could|how|what|why|when|is it|try|next|plan|going|gonna|will"
+            r"|want|recommend|suggest|goal|edit|change|fix|correct(?:ion)?|update|rename|should|wrong|not|instead"
+            r"|meant|actually|oops|was|were|make|set to|last|previous|that|those|these|it)\b",
+            message,
+            re.IGNORECASE,
+        ):
+            return False
+        return bool(re.match(
+            r"\s*[a-z][a-z' -]*\s(?:\d+\s*x\s*)?\d+\s*[x@]\s*\d", message, re.IGNORECASE
         ))
 
     @staticmethod
@@ -401,7 +417,8 @@ class MessageHandler:
             # Query history for personality comment
             exercise_ids = list({d["exercise_id"] for d in logged_set_data})
             history = await workout_set_repo.get_recent_for_exercises(
-                session, exercise_ids, user_id, exclude_batch=batch_id
+                session, exercise_ids, user_id, exclude_batch=batch_id,
+                limit_per_exercise=1000,  # all of it: PRs are all-time
             )
 
         # Heuristic decides whether anything noteworthy happened. If so, upgrade to an
@@ -412,7 +429,7 @@ class MessageHandler:
         if comment:
             summary = self._log_comment_summary(logged_set_data, history, comment)
             llm_comment = await self._llm.generate_log_comment(summary)
-            if llm_comment:
+            if llm_comment and self._comment_is_grounded(llm_comment, summary, comment):
                 comment = llm_comment
 
         if workout_data.date and workout_data.date != now_in_tz(user_tz).date():
@@ -437,6 +454,23 @@ class MessageHandler:
         return "\n".join(lines)
 
     @staticmethod
+    def _comment_is_grounded(comment: str, summary: str, heuristic: str) -> bool:
+        """Reject an LLM remark that claims a PR we didn't detect or invents a number.
+
+        Nov 2026: "a new personal best" for a tied 35 lb face pull, "a new PR" for a
+        tied 60 lb row, "55 lbs for 5 reps" for a set of 10.
+        """
+        claims_pr = re.search(
+            r"\bPRs?\b|\brecords?\b|\b(?:personal|new|all-time|lifetime) best\b",
+            comment, re.IGNORECASE,
+        )
+        if claims_pr and not heuristic.startswith("New PR"):
+            return False
+        number = r"\d+(?:\.\d+)?"
+        known = {float(n) for n in re.findall(number, summary)}
+        return all(float(n) in known for n in re.findall(number, comment))
+
+    @staticmethod
     def _generate_log_comment(
         logged_sets: list[dict],
         history: list,
@@ -447,7 +481,8 @@ class MessageHandler:
         """Return a one-line heuristic comment based on what was just logged.
 
         Checks in priority order, returns first match:
-        1. New PR (weight exceeds all historical weight for that exercise)
+        1. New PR (harder than every historical set of that exercise, units
+           reconciled; on assisted exercises less weight is harder)
         2. First time logging an exercise
         3. Back after gap (>3 days since the user's last logged set of anything,
            when `last_activity` is given; else since any logged exercise's last set)
@@ -478,16 +513,15 @@ class MessageHandler:
             if ex["is_cardio"] or not ex["weight"]:
                 continue
             ex_hist = hist_by_ex.get(ex["exercise_id"], [])
-            max_current = max(
-                (s["weight"] for s in logged_sets
-                 if s["exercise_id"] == ex["exercise_id"] and s["weight"]),
-                default=0,
+            current = max(
+                load_key(s["weight"], s.get("unit"), ex["name"]) for s in logged_sets
+                if s["exercise_id"] == ex["exercise_id"] and s["weight"]
             )
-            max_historical = max(
-                (ws.weight for ws in ex_hist if ws.weight is not None),
-                default=0,
-            )
-            if max_historical > 0 and max_current > max_historical:
+            historical = [
+                load_key(ws.weight, getattr(ws, "weight_unit", None), ex["name"])
+                for ws in ex_hist if ws.weight
+            ]
+            if historical and current > max(historical):
                 return f"New PR on {ex['name']}!"
 
         # 2. First time
@@ -520,7 +554,14 @@ class MessageHandler:
                 continue
             # Most recent historical set for this exercise
             most_recent = ex_hist[0]  # already sorted newest first
-            if most_recent.weight and ex["weight"] > most_recent.weight:
+            if most_recent.weight and (
+                load_key(ex["weight"], ex.get("unit"), ex["name"])
+                > load_key(
+                    most_recent.weight, getattr(most_recent, "weight_unit", None), ex["name"]
+                )
+            ):
+                if is_assisted(ex["name"]):
+                    return f"Less assistance on {ex['name']}."
                 return f"Moving up in weight on {ex['name']}."
 
         # 5. Pain in notes
@@ -566,7 +607,8 @@ class MessageHandler:
                 lines.append(f"- {ex['name']}: {', '.join(parts) or 'cardio'}")
             else:
                 weights = [s["weight"] for s in ex_sets if s["weight"]]
-                top = max(weights) if weights else None
+                hardest = min if is_assisted(ex["name"]) else max
+                top = hardest(weights) if weights else None
                 top_reps = next(
                     (s["reps"] for s in ex_sets if s["weight"] == top), ex_sets[0]["reps"]
                 )
@@ -585,15 +627,18 @@ class MessageHandler:
                 continue
             last = ex_hist[0]  # newest first
             last_date = last.set_date.strftime("%b %-d")
-            weighted = [h for h in ex_hist if h.weight is not None]
-            best = max((h.weight for h in weighted), default=None)
+            best = min(
+                (h for h in ex_hist if h.weight is not None),
+                key=lambda h: -load_key(h.weight, h.weight_unit, ex["name"]),
+                default=None,
+            )
             if last.weight is not None:
                 last_str = f"{last.reps or 0}x{last.weight:g} {last.weight_unit}"
             elif last.duration_minutes:
                 last_str = f"{last.duration_minutes} min"
             else:
                 last_str = f"{last.reps or 0} reps"
-            best_str = f"; best {best:g}" if best is not None else ""
+            best_str = f"; best {best.weight:g} {best.weight_unit}" if best else ""
             prior_lines.append(f"- {ex['name']}: last {last_str} on {last_date}{best_str}")
         if prior_lines:
             lines.append("PRIOR HISTORY:")
@@ -612,8 +657,12 @@ class MessageHandler:
             ]
             if not weights or not ex_hist:
                 continue
-            if max(weights) < ex_hist[0].weight:
+            unit = ex.get("unit")
+            now_key = max(load_key(w, unit, ex["name"]) for w in weights)
+            if now_key < load_key(ex_hist[0].weight, ex_hist[0].weight_unit, ex["name"]):
                 lighter.append(ex["name"])
+        if any(is_assisted(ex["name"]) for ex in order):
+            lines.append("NOTE: on assisted exercises the weight is help — less is harder.")
         if lighter:
             lines.append(
                 "NOTE: lighter than the last session for "
@@ -684,6 +733,48 @@ class MessageHandler:
         extra = f" (+{n - 1} more)" if n > 1 else ""
         return f"{name}{detail} in #{first.batch_id}{extra}"
 
+    @staticmethod
+    def _pick_rename_sets(
+        recent: list, target_name: str | None, rename_to: str, message: str
+    ) -> list:
+        """Sets from the user's latest workout day that a rename is about, or [].
+
+        "Those are all front raise, not lateral" means what was just logged. Looking up
+        "Lateral Raise" across all history edited a workout from April instead (Nov 22).
+        """
+        if not recent:
+            return []
+        day = max(recent, key=lambda ws: ws.id).set_date.date()
+        new_tokens = normalize_tokens(rename_to)
+        sets = [
+            ws for ws in recent
+            if ws.set_date.date() == day and score_match(rename_to, ws.exercise.name) < 1.0
+        ]
+        # What the user typed at the time already says the new name: a mis-match of ours.
+        mismatched = [
+            ws for ws in sets if new_tokens <= normalize_tokens(ws.raw_exercise_name or "")
+        ]
+        if target_name:
+            target_tokens = normalize_tokens(target_name)
+            named = [
+                ws for ws in sets
+                if target_tokens <= normalize_tokens(ws.exercise.name)
+                or score_match(target_name, ws.exercise.name) >= 0.5
+            ]
+        else:
+            newest = max((ws for ws in recent), key=lambda ws: ws.id)
+            named = [ws for ws in sets if ws.exercise_id == newest.exercise_id]
+        if not named:
+            return []
+        newest = max(named, key=lambda ws: ws.id)
+        same = [ws for ws in named if ws.exercise_id == newest.exercise_id]
+        chosen = [ws for ws in same if ws in mismatched]
+        if not chosen and re.search(r"\b(all|both|every)\b", message, re.IGNORECASE):
+            chosen = same
+        if not chosen:
+            chosen = [ws for ws in same if ws.batch_id == newest.batch_id]
+        return sorted(chosen, key=lambda ws: ws.id)
+
     async def _handle_edit_set(self, message: str, user_id: int) -> str:
         """Edit one or more sets — by batch_id, exercise name, or 'last'."""
         data = await self._llm.extract_edit_set_data(message)
@@ -727,6 +818,14 @@ class MessageHandler:
                 )
                 if not target_sets:
                     return f"Workout #{data.batch_id} not found (or not yours)."
+
+            elif rename_to and (
+                picked := self._pick_rename_sets(
+                    await workout_set_repo.get_latest_batches(session, user_id, limit=50),
+                    target_name, rename_to, message,
+                )
+            ):
+                target_sets = picked
 
             elif target_name:
                 # Resolve exercise name
@@ -788,7 +887,6 @@ class MessageHandler:
                 )
 
             # Capture before state and apply updates
-            batch_id = target_sets[0].batch_id
             change_lines: list[str] = []
             for ws in target_sets:
                 name = ws.exercise.name if ws.exercise else f"exercise #{ws.exercise_id}"
@@ -829,7 +927,9 @@ class MessageHandler:
 
         n = len(target_sets)
         set_word = "set" if n == 1 else "sets"
-        header = f"Edited {n} {set_word} in #{batch_id}:"
+        where = ", ".join(f"#{b}" for b in sorted({ws.batch_id for ws in target_sets}))
+        when = target_sets[0].set_date.strftime("%b %-d")
+        header = f"Edited {n} {set_word} in {where} ({when}):"
         return "\n".join([header] + change_lines)
 
     @staticmethod
@@ -1021,6 +1121,10 @@ class MessageHandler:
             old_batch_id = last_sets[0].batch_id
             now = now_in_tz(user_tz)
             sorted_sets = sorted(last_sets, key=lambda s: (s.exercise_id, s.set_number))
+            if mods["sets"] is None and mods["reps"] is not None:
+                # "Again 8@35" describes one set. After a 2x12 log it used to clone both
+                # sets, and the user deleted and re-logged it (Nov 19, Nov 29).
+                mods["sets"] = 1
             if mods["sets"]:
                 # "one more set" / "2x12@55": N sets of the most recently logged set,
                 # not a clone of the whole batch.
@@ -1418,41 +1522,38 @@ class MessageHandler:
         if not exercises:
             return f"No exercises catalogued for {group}."
 
-        # Gather recent sets across the group, then group by session (batch_id).
+        # One line per exercise per day, showing every set — a visit is one session
+        # however many messages it took to log.
         all_sets: list = []
         for ex in exercises:
             all_sets.extend(
-                await workout_set_repo.get_by_exercise(session, ex.id, user_id, limit=20)
+                await workout_set_repo.get_by_exercise(session, ex.id, user_id, limit=50)
             )
         if not all_sets:
             return f"No {group} sessions logged yet."
 
-        all_sets.sort(key=lambda s: s.set_date, reverse=True)
-        batches: OrderedDict[int, list] = OrderedDict()
+        names = {ex.id: ex.name for ex in exercises}
+        all_sets.sort(key=lambda s: s.id)
+        by_day: dict[tuple, list] = {}
         for s in all_sets:
-            batches.setdefault(s.batch_id, []).append(s)
+            by_day.setdefault((s.set_date.date(), s.exercise_id), []).append(s)
 
         lines: list[str] = [f"{group.capitalize()} — recent sessions:"]
-        for batch_sets in list(batches.values())[:12]:
-            first = batch_sets[0]
-            date_str = first.set_date.strftime("%b %-d")
-            # One entry per exercise within the session.
-            seen: set[int] = set()
-            for s in batch_sets:
-                if s.exercise_id in seen:
-                    continue
-                seen.add(s.exercise_id)
-                name = s.exercise.name if s.exercise else f"exercise #{s.exercise_id}"
+        for (day, ex_id), day_sets in sorted(
+            by_day.items(), key=lambda kv: (kv[0][0], kv[1][0].id), reverse=True
+        )[:12]:
+            details: list[str] = []
+            for s in day_sets:
                 if s.duration_minutes:
-                    parts = [f"{s.duration_minutes} min"]
+                    detail = f"{s.duration_minutes} min"
                     if s.distance:
-                        parts.append(f"{s.distance:g} mi")
-                    detail = ", ".join(parts)
+                        detail += f", {s.distance:g} mi"
                 elif s.weight is not None:
                     detail = f"{s.reps or 0}x{self._fmt_weight(s.weight, s.weight_unit, unit_pref)}"
                 else:
                     detail = f"{s.reps or 0} reps"
-                lines.append(f"  {date_str} — {name}: {detail}")
+                details.append(detail)
+            lines.append(f"  {day.strftime('%b %-d')} — {names[ex_id]}: {' / '.join(details)}")
 
         return "\n".join(lines)
 

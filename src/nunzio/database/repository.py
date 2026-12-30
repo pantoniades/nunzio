@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..exercise_names import score_match
+from ..stats import best_set, convert_weight
 from .models import (
     Base,
     BodyWeight,
@@ -360,17 +361,16 @@ class WorkoutSetRepository(BaseRepository[WorkoutSet, dict, dict]):
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
-    async def get_personal_records(
-        self, session: AsyncSession, exercise_id: int, user_id: int, *, limit: int = 10
+    async def get_weighted_sets(
+        self, session: AsyncSession, user_id: int
     ) -> List[WorkoutSet]:
-        """Get personal records for an exercise (by weight) for a user."""
+        """Every set with a weight for a user, oldest first, exercise eagerly loaded."""
         stmt = (
             select(WorkoutSet)
-            .where(WorkoutSet.exercise_id == exercise_id)
+            .options(selectinload(WorkoutSet.exercise))
             .where(WorkoutSet.user_id == user_id)
             .where(WorkoutSet.weight.isnot(None))
-            .order_by(WorkoutSet.weight.desc())
-            .limit(limit)
+            .order_by(WorkoutSet.id)
         )
         result = await session.execute(stmt)
         return list(result.scalars().all())
@@ -378,35 +378,17 @@ class WorkoutSetRepository(BaseRepository[WorkoutSet, dict, dict]):
     async def get_all_prs(
         self, session: AsyncSession, user_id: int
     ) -> List[WorkoutSet]:
-        """Get the heaviest set per exercise for a user (one row per exercise)."""
-        # Subquery: max weight per exercise
-        max_weight_sub = (
-            select(
-                WorkoutSet.exercise_id,
-                func.max(WorkoutSet.weight).label("max_weight"),
-            )
-            .where(WorkoutSet.user_id == user_id)
-            .where(WorkoutSet.weight.isnot(None))
-            .group_by(WorkoutSet.exercise_id)
-            .subquery()
-        )
-        # Join back to get the actual row (pick one via min id for determinism)
-        min_id_sub = (
-            select(func.min(WorkoutSet.id).label("ws_id"))
-            .where(WorkoutSet.user_id == user_id)
-            .where(WorkoutSet.exercise_id == max_weight_sub.c.exercise_id)
-            .where(WorkoutSet.weight == max_weight_sub.c.max_weight)
-            .group_by(WorkoutSet.exercise_id)
-            .subquery()
-        )
-        stmt = (
-            select(WorkoutSet)
-            .options(selectinload(WorkoutSet.exercise))
-            .where(WorkoutSet.id.in_(select(min_id_sub.c.ws_id)))
-            .order_by(WorkoutSet.weight.desc())
-        )
-        result = await session.execute(stmt)
-        return list(result.scalars().all())
+        """The hardest set per exercise (one row each), heaviest first.
+
+        Compared in Python: units differ between sets, and on assisted exercises
+        less weight is the record.
+        """
+        by_ex: dict[int, list] = {}
+        for ws in await self.get_weighted_sets(session, user_id):
+            by_ex.setdefault(ws.exercise_id, []).append(ws)
+        prs = [best_set(sets, sets[0].exercise.name) for sets in by_ex.values()]
+        prs.sort(key=lambda ws: convert_weight(ws.weight, ws.weight_unit, "lbs"), reverse=True)
+        return prs
 
     async def get_weekly_volume(
         self, session: AsyncSession, user_id: int, *, weeks: int = 8, unit: str = "lbs"

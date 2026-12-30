@@ -6,7 +6,7 @@ computes the single highest-priority trigger for each (a fresh PR, a streak
 milestone, or an inactivity nudge with a suggested focus), and sends one message —
 deduped through the `proactive_log` table so the same event is never sent twice.
 Nudges back off the longer they go unanswered (every other day at first, thinning to
-monthly) and are held entirely while the user has paused them.
+every two weeks) and are held entirely while the user has paused them.
 
 The trigger computation (`compute_checkin`) is pure of I/O beyond the DB session and
 takes `today` explicitly, so it can be unit-tested without patching the clock.
@@ -23,7 +23,8 @@ from .database.repository import (
     workout_set_repo,
 )
 from .llm.context import MAIN_GROUPS
-from .stats import compute_consistency
+from .exercise_names import is_assisted
+from .stats import compute_consistency, fresh_pr
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +38,16 @@ _STREAK_MILESTONES = {3, 5, 7, 10, 14, 21, 30, 50, 100}
 # Only nudge once the gap is both meaningfully long and well past the user's norm.
 _MIN_NUDGE_DAYS = 3
 _NUDGE_GAP_FACTOR = 1.5
+# ...but a user's norm can't raise the bar past this: a month off sick drags the average
+# gap up, and after Nov 29 it held the first nudge back to day 13.
+_MAX_NUDGE_THRESHOLD_DAYS = 4
 # Never nudge more often than every other day, however long the gap runs.
 _MIN_DAYS_BETWEEN_NUDGES = 2
 # Backoff: minimum days before the next nudge, indexed by how many nudges have gone
 # unanswered (sent since the last workout). Nudges never stop — they thin out to
-# monthly. Nov 2026: seven every-other-day nudges landed on an injured user.
-_NUDGE_BACKOFF_DAYS = (2, 2, 4, 7, 14, 30)
+# every two weeks. Nov 2026: seven every-other-day nudges landed on an injured user;
+# Dec 2026: 2/4/7/14/30 was too quiet, so the steps are gentler now.
+_NUDGE_BACKOFF_DAYS = (2, 2, 3, 4, 5, 7, 7, 10, 14)
 # How far back to look for a last workout once the 90-day window is empty.
 _LAST_WORKOUT_LOOKBACK_DAYS = 3650
 
@@ -81,19 +86,18 @@ async def compute_checkin(
     Priority: a PR logged in the last day > a streak milestone > an inactivity nudge.
     """
     # 1. Fresh PR — congratulate a personal record set on today or yesterday.
-    prs = await workout_set_repo.get_all_prs(session, user_id)
-    for pr in prs:
-        if pr.weight is None:
-            continue
-        if (today - _as_date(pr.set_date)).days <= 1:
-            name = pr.exercise.name if pr.exercise else "that lift"
-            reps = f" x {pr.reps}" if pr.reps else ""
-            ref = f"pr:{pr.exercise_id}:{pr.weight:g}"
-            msg = (
-                f"Caught that PR on {name} — {pr.weight:g} {pr.weight_unit}{reps}. "
-                f"Strong work. 💪"
-            )
-            return ("pr", ref, msg)
+    # An exercise's first day doesn't count: there was no record to beat.
+    pr = fresh_pr(await workout_set_repo.get_weighted_sets(session, user_id), today)
+    if pr:
+        name = pr.exercise.name if pr.exercise else "that lift"
+        reps = f" x {pr.reps}" if pr.reps else ""
+        assist = " of assistance" if is_assisted(name) else ""
+        return (
+            "pr",
+            f"pr:{pr.exercise_id}:{pr.weight:g}",
+            f"Caught that PR on {name} — {pr.weight:g} {pr.weight_unit}{assist}{reps}. "
+            f"Strong work. 💪",
+        )
 
     # 2 & 3. Consistency-based triggers.
     dates_90 = await workout_set_repo.get_workout_dates(session, user_id, days=90)
@@ -142,7 +146,7 @@ def _nudge_due(
         stats["streak"] not in _STREAK_MILESTONES
         and dsl is not None
         and dsl >= _MIN_NUDGE_DAYS
-        and (avg is None or dsl > avg * _NUDGE_GAP_FACTOR)
+        and (avg is None or dsl > min(avg * _NUDGE_GAP_FACTOR, _MAX_NUDGE_THRESHOLD_DAYS))
         # The user said they're out through this date ("injured till Tuesday").
         and (paused_until is None or today > paused_until)
         and (
