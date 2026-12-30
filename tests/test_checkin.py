@@ -46,8 +46,8 @@ def test_no_nudge_when_recent():
 
 
 def test_no_nudge_within_normal_gap():
-    # gap 4 days vs avg 3.5 → 4 <= 3.5 * 1.5, not overdue.
-    assert consistency_trigger(_stats(days_since_last=4, avg_gap=3.5), TODAY, None) is None
+    # 3 days idle is within the norm; the bar never rises past that.
+    assert consistency_trigger(_stats(days_since_last=3, avg_gap=3.5), TODAY, None) is None
 
 
 def test_nudge_without_history_avg():
@@ -122,9 +122,9 @@ def test_unanswered_nudges_thin_out():
 
 def test_long_average_gap_does_not_delay_the_first_nudge():
     """Dec 2026: a month off made avg_gap ~8, so the first nudge came on day 13."""
-    assert consistency_trigger(_stats(days_since_last=4, avg_gap=8.0), TODAY, None) is None
+    assert consistency_trigger(_stats(days_since_last=3, avg_gap=8.0), TODAY, None) is None
     assert consistency_trigger(
-        _stats(days_since_last=5, avg_gap=8.0), TODAY, None
+        _stats(days_since_last=4, avg_gap=8.0), TODAY, None
     ) is not None
 
 

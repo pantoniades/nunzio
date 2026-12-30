@@ -39,14 +39,14 @@ What works:
 - Message logging: every message logged to `message_log` table with intent, confidence, and response summary (v0.8: `extracted_data` now stores the classified intent JSON)
 
 ### v0.11 additions (from the Nov 16 – Dec 30 usage review)
-- **Nudges come sooner**: the "well past the user's norm" bar is capped at 4 days (`_MAX_NUDGE_THRESHOLD_DAYS`), so the first nudge lands by day 5 — a month off had inflated the average gap and held it to day 13. Backoff is now 2, 2, 3, 4, 5, 7, 7, 10, then every 14 days (was 2/2/4/7/14/30); still no cap
+- **Nudges come sooner**: the "well past the user's norm" bar is capped at 3 days (`_MAX_NUDGE_THRESHOLD_DAYS`), so the first nudge lands by day 4 — a month off had inflated the average gap and held it to day 13. Backoff is now 2, 2, 3, 4, 5, 7, 7, 10, then every 14 days (was 2/2/4/7/14/30); still no cap
 - **Real PRs only**: `stats.load_key()` compares loads across units and inverts assisted exercises (less assistance = harder). Check-ins skip an exercise's first day and ties. Log comments compare against all history, and `_comment_is_grounded()` drops an LLM remark that claims an undetected PR or contains a number not in its input
 - `_is_set_log()`: "Assist dip 10@100 less weight is heavier" was routed to `edit_set` and lost; exercise + numbers with no correction/question word is now a log whatever the classifier says (`edit_set` or `coaching`)
 - "Again 8@35" (reps given) logs one set; "again @55" (weight only) still repeats the whole batch
 - Renames ("those are all front raise, not lateral") look at the latest workout day first (`_pick_rename_sets()`) — one had edited an April workout. Edit replies show the date
 - Matching: names that each have a distinguishing word the other lacks are different movements ("front dumbbell raise" ≠ "Dumbbell Lateral Raise"); `assist`→`assisted`
 - Coaching lists new options when asked "what are some X exercises"; muscle-group history is one line per exercise per day with every set; repeated Telegram network errors log at most every 15 minutes
-- `scripts/migrate_v11.py` (dry run by default, `--apply`; idempotent): moves the Nov 22 front raises, restores the lost Dec 29 assisted dip set
+- `scripts/migrate_v11.py` (dry run by default, `--apply`; idempotent): moves the Nov 22 front raises, restores the lost Dec 29 assisted dip set. Applied to the live DB 2026-12-30 (backup in `backups/`)
 
 ### v0.10 additions
 - **Unit preference** (`user_settings.weight_unit`, `set_units` intent): "use pounds", "metric please", "give recommendations in lb, not kg". Default is metric (`DEFAULT_UNIT = "kg"` in `models.py`) for anyone who hasn't chosen; the real Telegram user is set to `lbs`. A weight logged without a unit takes the preference — decided in code (`_states_unit()`), not by the extractor; a stated unit always wins. Stats omit the unit only when it's the preferred one, weekly volume is converted into it (it used to sum kg and lbs raw), and coaching gets a `PREFERRED UNIT` line and converts history logged in the other unit

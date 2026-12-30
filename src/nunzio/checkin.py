@@ -38,9 +38,9 @@ _STREAK_MILESTONES = {3, 5, 7, 10, 14, 21, 30, 50, 100}
 # Only nudge once the gap is both meaningfully long and well past the user's norm.
 _MIN_NUDGE_DAYS = 3
 _NUDGE_GAP_FACTOR = 1.5
-# ...but a user's norm can't raise the bar past this: a month off sick drags the average
+# ...but a user's norm can't raise the bar past this (first nudge on day 4): a month off sick drags the average
 # gap up, and after Nov 29 it held the first nudge back to day 13.
-_MAX_NUDGE_THRESHOLD_DAYS = 4
+_MAX_NUDGE_THRESHOLD_DAYS = 3
 # Never nudge more often than every other day, however long the gap runs.
 _MIN_DAYS_BETWEEN_NUDGES = 2
 # Backoff: minimum days before the next nudge, indexed by how many nudges have gone
